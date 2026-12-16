@@ -121,6 +121,8 @@ pub struct Workspace {
     /// Shrink partially visible, unfocused columns to the visible part of the viewport.
     #[serde(skip)]
     pub(crate) fit_unfocused: bool,
+    #[serde(skip)]
+    pub(crate) fill_single_window: bool,
     /// Pixels reserved at the top of each Tabbed column for the tab strip
     /// overlay. The daemon sets this from `appearance.tab_strip_height` scaled
     /// by the focused monitor's DPI so the strip has room to render above
@@ -296,6 +298,7 @@ impl Default for Workspace {
             center_past_edges: false,
             center_columns: CenterColumns::Off,
             fit_unfocused: false,
+            fill_single_window: false,
             tab_strip_reserve_px: 0,
         }
     }
@@ -937,6 +940,10 @@ impl Workspace {
 
     pub fn center_columns(&self) -> CenterColumns {
         self.center_columns
+    }
+
+    pub fn set_fill_single_window(&mut self, fill: bool) {
+        self.fill_single_window = fill;
     }
 
     /// Set whether center-column can scroll past content edges.

@@ -137,6 +137,9 @@ pub struct LayoutConfig {
     #[serde(default = "default_gap")]
     pub gap: i32,
 
+    /// Fill the available area while the workspace has one tiled window.
+    pub fill_single_window: bool,
+
     /// Outer gap at the left edge of the viewport.
     #[serde(default = "default_outer_gap")]
     pub outer_gap_left: i32,
@@ -511,6 +514,7 @@ impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             gap: default_gap(),
+            fill_single_window: true,
             outer_gap_left: default_outer_gap(),
             outer_gap_right: default_outer_gap(),
             outer_gap_top: default_outer_gap(),
