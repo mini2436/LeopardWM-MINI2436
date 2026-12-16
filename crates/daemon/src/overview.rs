@@ -376,6 +376,17 @@ impl AppState {
             });
         let sources: Vec<(u64, Rect, Option<usize>)> = if let Some(fs_wid) = fullscreen {
             vec![(fs_wid, viewport_region, None)]
+        } else if let Some(placement) = ws
+            .single_window_fill_placement(work_area)
+            .filter(|placement| placement.window_id != crate::state::DRAG_PLACEHOLDER_HWND)
+        {
+            let rect = Rect::new(
+                scroll + placement.rect.x - work_area.x,
+                placement.rect.y - work_area.y,
+                placement.rect.width,
+                placement.rect.height,
+            );
+            vec![(placement.window_id, rect, None)]
         } else {
             ws.placements_for_full_strip(virtual_viewport)
                 .into_iter()

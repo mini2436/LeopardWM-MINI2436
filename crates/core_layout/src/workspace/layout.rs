@@ -58,6 +58,9 @@ impl Workspace {
     ///
     /// Note: Negative gaps are treated as zero for calculation purposes.
     pub fn compute_placements(&self, viewport: Rect) -> Vec<WindowPlacement> {
+        if let Some(placement) = self.single_window_fill_placement(viewport) {
+            return vec![placement];
+        }
         let offsets: Vec<i32> = self
             .rows
             .iter()
@@ -278,6 +281,9 @@ impl Workspace {
     /// This is similar to `compute_placements` but uses `effective_scroll_offset()`
     /// per row to support smooth scrolling animations.
     pub fn compute_placements_animated(&self, viewport: Rect) -> Vec<WindowPlacement> {
+        if let Some(placement) = self.single_window_fill_placement(viewport) {
+            return vec![placement];
+        }
         let offsets: Vec<i32> = self
             .rows
             .iter()
@@ -292,6 +298,70 @@ impl Workspace {
         }
 
         self.compute_non_fullscreen_placements(viewport, &offsets)
+    }
+
+    /// Fill the work area for one tiled window without changing its saved column
+    /// width, row, or scroll state. Minimized windows do not take up layout space.
+    pub fn single_window_fill_placement(&self, viewport: Rect) -> Option<WindowPlacement> {
+        if !self.fill_single_window
+            || self
+                .fullscreen_window
+                .is_some_and(|id| self.contains_window(id) && !self.minimized_windows.contains(&id))
+            || self
+                .floating_windows
+                .iter()
+                .any(|window| !self.minimized_windows.contains(&window.id))
+        {
+            return None;
+        }
+
+        let mut visible_windows = self.rows.iter().enumerate().flat_map(|(row_index, row)| {
+            row.columns
+                .iter()
+                .enumerate()
+                .flat_map(move |(column_index, column)| {
+                    column
+                        .windows()
+                        .iter()
+                        .copied()
+                        .filter_map(move |window_id| {
+                            (!self.minimized_windows.contains(&window_id)).then_some((
+                                row_index,
+                                column_index,
+                                column,
+                                window_id,
+                            ))
+                        })
+                })
+        });
+        let (row_index, column_index, column, window_id) = visible_windows.next()?;
+        if visible_windows.next().is_some() {
+            return None;
+        }
+
+        let tab_reserve = if column.is_tabbed() {
+            self.tab_strip_reserve_px.max(0)
+        } else {
+            0
+        };
+        let top = self.outer_gap_top.max(0).saturating_add(tab_reserve);
+        let height = viewport
+            .height
+            .saturating_sub(top)
+            .saturating_sub(self.outer_gap_bottom.max(0))
+            .max(0);
+        Some(WindowPlacement {
+            window_id,
+            rect: Rect::new(
+                viewport.x.saturating_add(self.outer_gap_left.max(0)),
+                viewport.y.saturating_add(top),
+                self.visible_width(viewport.width),
+                height,
+            ),
+            visibility: Visibility::Visible,
+            column_index,
+            row_index,
+        })
     }
 
     /// Compute placements when a window is fullscreen.

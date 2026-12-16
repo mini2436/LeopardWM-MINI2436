@@ -34,6 +34,9 @@ pub fn render_config(overrides: &TemplateOverrides) -> String {
 # Gap between columns in pixels
 gap = {gap}
 
+# Expand a sole visible tiled window to fill the work area.
+fill_single_window = true
+
 # Outer gaps at the edges of the viewport in pixels
 outer_gap_left = {outer_gap}
 outer_gap_right = {outer_gap}

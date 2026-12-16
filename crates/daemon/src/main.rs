@@ -1673,11 +1673,12 @@ async fn setup_tray(
     event_tx: &mpsc::Sender<DaemonEvent>,
     thread_handles: &mut Vec<std::thread::JoinHandle<()>>,
 ) -> (Option<tray::TrayManager>, Arc<quit_fallback::QuitFallback>) {
-    let (quit_cancelled, quit_epoch) = {
+    let (quit_cancelled, quit_epoch, initial_workspace) = {
         let state = state.lock().await;
         (
             state.apply_worker_cancelled.clone(),
             state.apply_epoch.clone(),
+            (state.active_workspace_idx(state.focused_monitor) + 1) as u8,
         )
     };
     let quit_thread_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1709,6 +1710,7 @@ async fn setup_tray(
     let manager = match tray::TrayManager::new(
         tray_sync_tx,
         initial_toggles,
+        initial_workspace,
         quit_fallback.clone(),
         quit_thread_id,
     ) {
@@ -3977,6 +3979,9 @@ async fn finish_daemon_event(ctx: &mut EventLoopCtx<'_>) {
             .display_change_apply_retry
             .as_ref()
             .map(|retry| retry.generation);
+        if let Some(manager) = ctx.tray_manager {
+            manager.update_workspace((state.active_workspace_idx(state.focused_monitor) + 1) as u8);
+        }
         state.publish_workspace_state_if_subscribed();
         if std::mem::take(&mut state.settings_health_dirty) {
             settings::push_health(&settings::troubleshooting::health(&state));

@@ -57,6 +57,7 @@ pub(crate) fn taskbar_button_action(
 /// scaled for the monitor.
 pub(crate) struct ScaledLayoutParams {
     pub gap: i32,
+    pub fill_single_window: bool,
     pub outer_gap_left: i32,
     pub outer_gap_right: i32,
     pub outer_gap_top: i32,
@@ -100,6 +101,7 @@ impl ScaledLayoutParams {
 
         Self {
             gap,
+            fill_single_window: layout.fill_single_window,
             outer_gap_left,
             outer_gap_right,
             outer_gap_top,
@@ -122,6 +124,7 @@ impl ScaledLayoutParams {
     /// Apply scaled gap and width values to a workspace at a given 0-based index.
     pub fn apply_to(&self, workspace: &mut Workspace, ws_idx: usize) {
         workspace.set_gap(self.gap);
+        workspace.set_fill_single_window(self.fill_single_window);
         workspace.set_outer_gaps(
             self.outer_gap_left,
             self.outer_gap_right,

@@ -41,6 +41,7 @@ mod win32_msg {
     pub const WM_APP_UPDATE_PAUSE: u32 = 0x8001; // WM_APP + 1
     pub const WM_APP_UPDATE_TOGGLES: u32 = 0x8002; // WM_APP + 2
     pub const WM_APP_UPDATE_RELEASE_INFO: u32 = 0x8003; // WM_APP + 3
+    pub const WM_APP_UPDATE_WORKSPACE: u32 = 0x8004; // WM_APP + 4
 
     extern "system" {
         pub fn GetCurrentThreadId() -> u32;
@@ -134,6 +135,7 @@ pub const TASKBAR_SHOW_ALL: u8 = 2;
 /// and mutexes, with `PostThreadMessageW` to wake the thread.
 struct SharedState {
     language: Mutex<String>,
+    active_workspace: AtomicU8,
     paused: AtomicBool,
     tooltip_text: Mutex<String>,
     active_border: AtomicBool,
@@ -204,11 +206,13 @@ impl TrayManager {
     pub fn new(
         event_sender: mpsc::Sender<TrayEvent>,
         initial: QuickToggleState,
+        initial_workspace: u8,
         quit_fallback: Arc<crate::quit_fallback::QuitFallback>,
         quit_thread_id: Arc<AtomicU32>,
     ) -> Result<Self, TrayError> {
         let shared = Arc::new(SharedState {
             language: Mutex::new(initial.language.clone()),
+            active_workspace: AtomicU8::new(initial_workspace),
             paused: AtomicBool::new(false),
             tooltip_text: Mutex::new(crate::locale::text(
                 &initial.language,
@@ -380,6 +384,24 @@ impl TrayManager {
         }
     }
 
+    /// Update the number on the tray icon when the active workspace changes.
+    pub fn update_workspace(&self, workspace: u8) {
+        let previous = self
+            .shared
+            .active_workspace
+            .swap(workspace, Ordering::Relaxed);
+        if workspace != previous {
+            unsafe {
+                win32_msg::PostThreadMessageW(
+                    self.msg_thread_id,
+                    win32_msg::WM_APP_UPDATE_WORKSPACE,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
     /// Record the latest available release tag (e.g. `v0.1.11`) and refresh
     /// the tray's update menu item label. Pass `None` to reset to the default
     /// "Check for Updates" label.
@@ -465,7 +487,8 @@ fn run_tray_thread(
     // Enable dark mode for native context menus before any menu is created.
     enable_dark_mode_menus();
 
-    let (tray, items) = match build_tray(&initial) {
+    let mut rendered_workspace = shared.active_workspace.load(Ordering::Relaxed);
+    let (tray, items) = match build_tray(&initial, rendered_workspace) {
         Ok(v) => v,
         Err(e) => {
             let _ = init_tx.send(Err(e));
@@ -501,6 +524,18 @@ fn run_tray_thread(
                         let text = shared.tooltip_text.lock().ok().map(|text| text.clone());
                         if let Some(text) = text {
                             let _ = tray.set_tooltip(Some(text.as_str()));
+                        }
+                        continue;
+                    }
+                    win32_msg::WM_APP_UPDATE_WORKSPACE => {
+                        let workspace = shared.active_workspace.load(Ordering::Relaxed);
+                        if workspace != rendered_workspace {
+                            match update_workspace_icon(&tray, workspace) {
+                                Ok(()) => rendered_workspace = workspace,
+                                Err(error) => {
+                                    tracing::warn!(workspace, %error, "Failed to update workspace tray icon");
+                                }
+                            }
                         }
                         continue;
                     }
@@ -693,7 +728,10 @@ fn update_label(language: &str, tag: Option<&str>) -> String {
 
 /// Build the tray icon with its context menu. Called on the message-loop
 /// thread so the hidden notification window belongs to that thread.
-fn build_tray(initial: &QuickToggleState) -> Result<(tray_icon::TrayIcon, TrayItems), TrayError> {
+fn build_tray(
+    initial: &QuickToggleState,
+    workspace: u8,
+) -> Result<(tray_icon::TrayIcon, TrayItems), TrayError> {
     let menu = Menu::new();
     let append = |item: &dyn tray_icon::menu::IsMenuItem| -> Result<(), TrayError> {
         menu.append(item)
@@ -967,7 +1005,10 @@ fn build_tray(initial: &QuickToggleState) -> Result<(tray_icon::TrayIcon, TrayIt
         None,
     ))?;
 
-    let icon = create_default_icon()?;
+    let icon = create_workspace_icon(workspace).or_else(|error| {
+        tracing::warn!(workspace, %error, "Falling back to the default tray icon");
+        create_default_icon()
+    })?;
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
@@ -1129,6 +1170,130 @@ fn create_default_icon() -> Result<tray_icon::Icon, TrayError> {
 
     tray_icon::Icon::from_rgba(rgba, info.width, info.height)
         .map_err(|e| TrayError::Icon(e.to_string()))
+}
+
+fn update_workspace_icon(tray: &tray_icon::TrayIcon, workspace: u8) -> Result<(), TrayError> {
+    tray.set_icon(Some(create_workspace_icon(workspace)?))
+        .map_err(|error| TrayError::Icon(error.to_string()))
+}
+
+const WORKSPACE_ICON_SIZE: usize = 32;
+
+/// Five-by-seven bitmap glyphs for 1-9. Rendering these ourselves keeps the
+/// dynamic icon deterministic and avoids depending on a particular Windows
+/// font having the Unicode circled-number glyphs installed.
+const WORKSPACE_DIGITS: [[u8; 7]; 9] = [
+    [
+        0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+    ],
+    [
+        0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+    ],
+    [
+        0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+    ],
+    [
+        0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+    ],
+    [
+        0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110,
+    ],
+    [
+        0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+    ],
+    [
+        0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+    ],
+    [
+        0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+    ],
+    [
+        0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+    ],
+];
+
+fn workspace_icon_rgba(workspace: u8) -> Result<Vec<u8>, TrayError> {
+    if !(1..=9).contains(&workspace) {
+        return Err(TrayError::Icon(format!(
+            "workspace icon index must be 1-9, got {workspace}"
+        )));
+    }
+
+    let mut rgba = vec![0u8; WORKSPACE_ICON_SIZE * WORKSPACE_ICON_SIZE * 4];
+    let center = (WORKSPACE_ICON_SIZE as f32 - 1.0) / 2.0;
+    // Fill virtually the entire HICON canvas. Windows still owns the fixed
+    // notification-area slot, but minimizing transparent canvas padding makes
+    // the circle appear at the largest size that slot allows.
+    let outer_radius = 15.75f32;
+    let inner_radius = 13.4f32;
+
+    for y in 0..WORKSPACE_ICON_SIZE {
+        for x in 0..WORKSPACE_ICON_SIZE {
+            // Four-by-four supersampling gives the circular edge a stable,
+            // antialiased outline at the small sizes used by the Windows tray.
+            let mut disk_samples = 0u16;
+            let mut ring_samples = 0u16;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = x as f32 + (sx as f32 + 0.5) / 4.0;
+                    let py = y as f32 + (sy as f32 + 0.5) / 4.0;
+                    let dx = px - (center + 0.5);
+                    let dy = py - (center + 0.5);
+                    let distance = (dx * dx + dy * dy).sqrt();
+                    if distance <= outer_radius {
+                        disk_samples += 1;
+                    }
+                    if distance > inner_radius && distance <= outer_radius {
+                        ring_samples += 1;
+                    }
+                }
+            }
+            if disk_samples == 0 {
+                continue;
+            }
+            let offset = (y * WORKSPACE_ICON_SIZE + x) * 4;
+            let ring_mix = ring_samples as f32 / disk_samples as f32;
+            // Windows accent-blue disc with a bright outer ring. It remains
+            // legible on both light and dark taskbars.
+            rgba[offset] = (0.0 * (1.0 - ring_mix) + 225.0 * ring_mix) as u8;
+            rgba[offset + 1] = (120.0 * (1.0 - ring_mix) + 245.0 * ring_mix) as u8;
+            rgba[offset + 2] = (212.0 * (1.0 - ring_mix) + 255.0 * ring_mix) as u8;
+            rgba[offset + 3] = ((disk_samples as f32 / 16.0) * 255.0).round() as u8;
+        }
+    }
+
+    let glyph = WORKSPACE_DIGITS[(workspace - 1) as usize];
+    let scale = 3usize;
+    let glyph_width = 5 * scale;
+    let glyph_height = 7 * scale;
+    let origin_x = (WORKSPACE_ICON_SIZE - glyph_width) / 2;
+    let origin_y = (WORKSPACE_ICON_SIZE - glyph_height) / 2;
+    for (row, bits) in glyph.iter().enumerate() {
+        for column in 0..5 {
+            if bits & (1 << (4 - column)) == 0 {
+                continue;
+            }
+            for dy in 0..scale {
+                for dx in 0..scale {
+                    let x = origin_x + column * scale + dx;
+                    let y = origin_y + row * scale + dy;
+                    let offset = (y * WORKSPACE_ICON_SIZE + x) * 4;
+                    rgba[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+    }
+
+    Ok(rgba)
+}
+
+fn create_workspace_icon(workspace: u8) -> Result<tray_icon::Icon, TrayError> {
+    tray_icon::Icon::from_rgba(
+        workspace_icon_rgba(workspace)?,
+        WORKSPACE_ICON_SIZE as u32,
+        WORKSPACE_ICON_SIZE as u32,
+    )
+    .map_err(|error| TrayError::Icon(error.to_string()))
 }
 
 #[derive(Debug, Error)]
