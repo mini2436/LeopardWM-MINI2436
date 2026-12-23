@@ -2865,6 +2865,7 @@ mod tests {
         let mut failures = Vec::new();
         for frame_first in [true, false] {
             let mut config = crate::config::Config::default();
+            config.layout.fill_single_window = false;
             config.layout.offscreen_mode = OffscreenMode::Park;
             config.layout.center_past_edges = true;
             config.layout.gap = 0;
@@ -2981,6 +2982,7 @@ mod tests {
     fn park_mode_settled_projection_parks_overlapping_columns() {
         for layout_transition in [false, true] {
             let mut config = crate::config::Config::default();
+            config.layout.fill_single_window = false;
             config.layout.offscreen_mode = OffscreenMode::Park;
             config.layout.gap = 0;
             config.layout.outer_gap_left = 0;

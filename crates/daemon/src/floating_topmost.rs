@@ -884,9 +884,14 @@ mod tests {
     #[test]
     fn monitor_sized_tile_is_not_fullscreen_but_a_narrower_tile_at_monitor_size_is() {
         // Protects the tile-versus-fullscreen test: a tile that fills the monitor by layout must not demote floats.
-        for (tile_width, fullscreen) in [(1920, false), (960, true)] {
+        for (tile_width, fill, drawn_width, fullscreen) in [
+            (1920, false, 1920, false),
+            (960, false, 960, true),
+            (960, true, 1920, false),
+        ] {
             let mut config = Config::default();
             config.behavior.floating_above_tiled = true;
+            config.layout.fill_single_window = fill;
             config.layout.gap = 0;
             config.layout.outer_gap_left = 0;
             config.layout.outer_gap_right = 0;
@@ -901,7 +906,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 state.compute_window_layout_rect(100),
-                Some(Rect::new(0, 0, tile_width, 1080))
+                Some(Rect::new(0, 0, drawn_width, 1080))
             );
             let observation = state.observe_foreground(probe(100, Some(MONITOR_1)));
             assert_eq!(

@@ -1313,6 +1313,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_icons_are_valid_distinct_rgba_images() {
+        for workspace in 1..=9 {
+            create_workspace_icon(workspace).expect("valid Windows icon");
+        }
+        let icons: Vec<Vec<u8>> = (1..=9)
+            .map(|workspace| workspace_icon_rgba(workspace).expect("valid workspace icon"))
+            .collect();
+
+        for icon in &icons {
+            assert_eq!(icon.len(), WORKSPACE_ICON_SIZE * WORKSPACE_ICON_SIZE * 4);
+            assert_eq!(icon[3], 0, "top-left corner must be transparent");
+            let top_right_alpha = (WORKSPACE_ICON_SIZE - 1) * 4 + 3;
+            assert_eq!(icon[top_right_alpha], 0, "top-right must be transparent");
+            let center =
+                (WORKSPACE_ICON_SIZE / 2 * WORKSPACE_ICON_SIZE + WORKSPACE_ICON_SIZE / 2) * 4;
+            assert_eq!(icon[center + 3], 255, "icon center must be opaque");
+        }
+
+        for (index, icon) in icons.iter().enumerate() {
+            assert!(
+                icons.iter().skip(index + 1).all(|other| other != icon),
+                "workspace digit images must be distinct"
+            );
+        }
+        assert!(workspace_icon_rgba(0).is_err());
+        assert!(workspace_icon_rgba(10).is_err());
+    }
+
+    #[test]
     fn test_create_default_icon() {
         let icon = create_default_icon();
         assert!(icon.is_ok(), "Should create default icon successfully");

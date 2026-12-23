@@ -476,3 +476,64 @@ impl Workspace {
         placements
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sole_tiled_window_fills_work_area_without_changing_its_column_width() {
+        let mut workspace = Workspace::with_gaps(10, 0);
+        workspace.set_fill_single_window(true);
+        workspace.set_row_layout(&[0.5, 0.5]);
+        let viewport = Rect::new(60, 30, 1200, 830);
+        workspace.insert_window_in_row(1, 1, Some(500)).unwrap();
+
+        for placements in [
+            workspace.compute_placements(viewport),
+            workspace.compute_placements_animated(viewport),
+        ] {
+            assert_eq!(placements.len(), 1);
+            assert_eq!(placements[0].rect, viewport);
+            assert_eq!(placements[0].row_index, 1);
+        }
+        assert_eq!(workspace.column_for_row(1, 0).unwrap().width(), 500);
+
+        workspace.insert_window_in_row(2, 0, Some(400)).unwrap();
+        let placements = workspace.compute_placements(viewport);
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[1].rect.width, 500);
+        assert!(placements[1].rect.height < viewport.height);
+
+        workspace.mark_minimized(2);
+        assert_eq!(workspace.compute_placements(viewport)[0].rect, viewport);
+        workspace.mark_restored(2);
+        assert_eq!(workspace.compute_placements(viewport)[1].rect.width, 500);
+        workspace.remove_window(2).unwrap();
+        assert_eq!(workspace.compute_placements(viewport)[0].rect, viewport);
+    }
+
+    #[test]
+    fn single_window_fill_respects_gaps_and_excludes_floating_and_tabbed_companions() {
+        let mut workspace = Workspace::with_directional_gaps(0, 5, 15, 10, 20);
+        workspace.set_fill_single_window(true);
+        workspace.insert_window(1, Some(500)).unwrap();
+        let viewport = Rect::new(60, 30, 1200, 830);
+        let filled = Rect::new(65, 40, 1180, 800);
+        assert_eq!(workspace.compute_placements(viewport)[0].rect, filled);
+
+        workspace
+            .add_floating(2, Rect::new(80, 40, 400, 300))
+            .unwrap();
+        assert_eq!(workspace.compute_placements(viewport)[0].rect.width, 500);
+        workspace.mark_minimized(2);
+        assert_eq!(workspace.compute_placements(viewport)[0].rect, filled);
+        workspace.insert_window_in_column(3, 0).unwrap();
+        workspace.toggle_focused_column_tabbed_mode();
+        assert!(workspace.single_window_fill_placement(viewport).is_none());
+        workspace.remove_window(3).unwrap();
+
+        workspace.set_fill_single_window(false);
+        assert_eq!(workspace.compute_placements(viewport)[0].rect.width, 500);
+    }
+}

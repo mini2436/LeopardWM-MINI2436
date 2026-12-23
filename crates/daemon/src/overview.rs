@@ -2281,6 +2281,7 @@ mod tests {
         let mut state = test_state();
         add_windows(&mut state, 0, &[101]);
         let ws = &mut state.workspaces.get_mut(&1).unwrap()[0];
+        ws.set_fill_single_window(false);
         ws.set_all_column_widths(400);
         ws.set_center_columns(leopardwm_core_layout::CenterColumns::Single);
         ws.set_scroll_offset(137.0);
@@ -2291,6 +2292,16 @@ mod tests {
         assert_eq!(card.from_rect.unwrap().x, 760);
         assert_eq!(card.from_rect.unwrap().width, 400);
         assert_eq!(state.workspaces[&1][0].scroll_offset(), -750.0);
+    }
+
+    #[test]
+    fn single_tiled_window_fills_the_default_config_work_area_in_overview() {
+        let mut state = test_state();
+        add_windows(&mut state, 0, &[101]);
+        let (_, model) = state.build_overview_model().expect("model");
+        let card = &model.rows[0].cards[0];
+        assert_eq!(card.window_id, 101);
+        assert_eq!(card.from_rect, Some(Rect::new(10, 10, 1900, 1020)));
     }
 
     #[test]

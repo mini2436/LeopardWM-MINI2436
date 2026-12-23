@@ -533,6 +533,7 @@ fn placement_state(window_ids: &[u64]) -> AppState {
         scale_factor: 1.0,
     }];
     let mut config = test_config();
+    config.layout.fill_single_window = false;
     config.appearance.active_border = false;
     config.animation.layout_duration_ms = 0;
     config.animation.scroll_duration_ms = 0;

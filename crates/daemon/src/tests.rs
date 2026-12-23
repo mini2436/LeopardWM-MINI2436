@@ -4028,10 +4028,17 @@ fn test_hidden_still_visible_skips_departure_cleanup() {
 
 #[test]
 fn minimizing_the_last_column_does_not_refocus_a_peer_at_landing() {
+    for fill in [false, true] {
+        verify_minimized_landing(fill);
+    }
+}
+
+fn verify_minimized_landing(fill: bool) {
     let _desktop = display_change_regression::FixtureDesktop::enter();
     let peer = ResizeTestWindow::new(500);
     let minimized = ResizeTestWindow::new(500);
     let mut config = test_config();
+    config.layout.fill_single_window = fill;
     config.behavior.swap_chain_ghost_animation = false;
     config.appearance.active_border = false;
     let mut state = AppState::new_with_config(config, test_monitors());
@@ -4048,9 +4055,14 @@ fn minimizing_the_last_column_does_not_refocus_a_peer_at_landing() {
     state.start_layout_transition_with_duration(before, 150);
 
     state.reconcile_minimized_without_departure(minimized.id());
+    let expected = if fill {
+        Rect::new(10, 10, 1900, 1020)
+    } else {
+        peer_rect
+    };
     assert_eq!(
         state.snapshot_layout(),
-        HashMap::from([(peer.id(), peer_rect)])
+        HashMap::from([(peer.id(), expected)])
     );
     state.tick_animations(1_000);
     state.finish_animation_landing_focus_resync(state.pending_suppress_landing_focus_resync);
@@ -4763,7 +4775,9 @@ fn assert_drag_to_other_workspace_repairs_source_scroll(
 #[test]
 fn maximized_column_drag_restores_width_at_destination() {
     for (target_monitor, target_idx, target_row) in [(1, 0, 1), (1, 1, 0), (2, 0, 0)] {
-        let mut state = AppState::new_with_config(test_config(), two_monitors());
+        let mut config = test_config();
+        config.layout.fill_single_window = false;
+        let mut state = AppState::new_with_config(config, two_monitors());
         state.paused = true;
         state.reduce_motion = true;
         let source_width = state.viewport_width_for(1);
@@ -30600,6 +30614,7 @@ fn test_restore_center_single_column_runtime_setting() {
     for enabled in [false, true] {
         for restore_path in 0..3 {
             let mut state = structure_restore_state();
+            state.config.layout.fill_single_window = false;
             state.config.layout.center_columns.center_columns = if enabled {
                 crate::config::CenterColumnsConfig::Single
             } else {
@@ -30640,9 +30655,9 @@ fn test_restore_center_single_column_runtime_setting() {
                 state.restore_workspace_structure_with(&snapshot, Some(0), |_| true);
             } else {
                 if restore_path == 2 {
-                    state.workspaces.get_mut(&2).unwrap()[0]
-                        .insert_window(100, Some(400))
-                        .unwrap();
+                    let workspace = &mut state.workspaces.get_mut(&2).unwrap()[0];
+                    workspace.set_fill_single_window(false);
+                    workspace.insert_window(100, Some(400)).unwrap();
                 }
                 state.restore_state(&snapshot);
             }
@@ -31034,6 +31049,7 @@ fn center_columns_reload_updates_existing_workspace() {
 #[test]
 fn test_center_single_column_toggle_off_places_centered_then_lands_at_edge() {
     let mut config = test_config();
+    config.layout.fill_single_window = false;
     config.layout.center_columns.center_columns = crate::config::CenterColumnsConfig::Single;
     config.layout.outer_gap_left = 20;
     config.layout.outer_gap_right = 20;
@@ -32476,7 +32492,9 @@ fn test_width_only_persistence_tracks_requested_not_native_width() {
 #[test]
 fn test_width_only_persistence_command_saves_unchanged_placements() {
     let window_id = u64::MAX - 1;
-    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mut config = test_config();
+    config.layout.fill_single_window = false;
+    let mut state = AppState::new_with_config(config, test_monitors());
     state.paused = false;
     state.reduce_motion = true;
     let workspace = state.focused_workspace_mut().unwrap();
@@ -32519,7 +32537,9 @@ fn test_width_only_persistence_command_saves_unchanged_placements() {
 #[test]
 fn test_width_only_persistence_resize_queues_save() {
     let window_id = u64::MAX - 1;
-    let mut state = AppState::new_with_config(test_config(), test_monitors());
+    let mut config = test_config();
+    config.layout.fill_single_window = false;
+    let mut state = AppState::new_with_config(config, test_monitors());
     state.paused = false;
     state.reduce_motion = true;
     state
