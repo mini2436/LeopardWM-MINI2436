@@ -43,6 +43,7 @@ pub(crate) struct DragState {
     pub(crate) current_column_index: usize,
     pub(crate) last_drop_target: Option<DropTarget>,
     pub(crate) last_hint_update: Option<std::time::Instant>,
+    pub(crate) preview_reorders: Option<bool>,
     /// Whether the tiled window was detached from its source during drag.
     pub(crate) removed_from_source: bool,
     pub(crate) preview_mode: DragPreviewMode,
@@ -65,6 +66,7 @@ pub(crate) struct DragState {
     /// Column width of the dragged window at drag start, used to preserve
     /// column width when moving across rows or creating new columns.
     pub(crate) source_column_width: Option<i32>,
+    pub(crate) reorder_highlight_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,6 +505,8 @@ pub(crate) struct AppState {
     pub(crate) border_frame: Option<leopardwm_platform_win32::border::BorderFrame>,
     pub(crate) focus_placeholder:
         Option<leopardwm_platform_win32::focus_placeholder::FocusPlaceholder>,
+    /// Only an Overview reveal borrows the placeholder until animation landing.
+    pub(crate) overview_focus_pending: bool,
     #[cfg(test)]
     pub(crate) border_hide_count: AtomicUsize,
     #[cfg(test)]
@@ -726,6 +730,8 @@ pub(crate) struct AppState {
     /// Lightweight daemon-side mirror — the platform-layer global static is
     /// the authoritative recovery set.
     pub(crate) snap_disabled_hwnds: HashSet<u64>,
+    /// Windows animation effects setting as last applied by `refresh_reduce_motion`.
+    pub(crate) windows_animations_enabled: bool,
     pub(crate) on_battery_or_saver: bool,
     /// Skip animations when accessibility disables them, or on battery/power
     /// saver when `animation.reduce_motion_on_battery` is enabled.
@@ -790,6 +796,10 @@ pub(crate) struct AppState {
     #[cfg(test)]
     pub(crate) injected_foreground_hwnd: Option<Option<u64>>,
     #[cfg(test)]
+    pub(crate) layout_apply_count: usize,
+    #[cfg(test)]
+    pub(crate) foreground_sync_targets: Vec<Option<u64>>,
+    #[cfg(test)]
     pub(crate) foreground_release_requests: Vec<(u64, Rect)>,
     #[cfg(test)]
     pub(crate) injected_foreground_is_valid: Option<bool>,
@@ -799,6 +809,8 @@ pub(crate) struct AppState {
     pub(crate) injected_lifetime_tokens: HashMap<u64, u64>,
     #[cfg(test)]
     pub(crate) injected_managed_tokens: HashMap<u64, u64>,
+    #[cfg(test)]
+    pub(crate) injected_managed_gone_after_reads: std::cell::Cell<Option<(u64, usize)>>,
     #[cfg(test)]
     pub(crate) injected_live_hwnds: HashSet<u64>,
     #[cfg(test)]
@@ -1106,8 +1118,6 @@ impl AppState {
             }
         }
 
-        let platform_config = PlatformConfig::default();
-
         let compiled_rules = config.compile_window_rules();
 
         Self {
@@ -1117,7 +1127,7 @@ impl AppState {
             floating_focus: HashMap::new(),
             monitors: monitor_map,
             focused_monitor,
-            platform_config,
+            platform_config: PlatformConfig::default(),
             config,
             compiled_rules,
             scratchpad: None,
@@ -1139,6 +1149,7 @@ impl AppState {
                 leopardwm_platform_win32::border::BorderFrame::new().ok()
             },
             focus_placeholder: None,
+            overview_focus_pending: false,
             #[cfg(test)]
             border_hide_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1249,6 +1260,7 @@ impl AppState {
             post_admission_maximize_restore_eligible: HashMap::new(),
             window_last_maximized_at: HashMap::new(),
             snap_disabled_hwnds: HashSet::new(),
+            windows_animations_enabled: animations_enabled,
             on_battery_or_saver,
             reduce_motion: initial_reduce_motion,
             high_contrast: leopardwm_platform_win32::is_high_contrast_enabled(),
@@ -1269,6 +1281,10 @@ impl AppState {
             #[cfg(test)]
             injected_foreground_hwnd: None,
             #[cfg(test)]
+            layout_apply_count: 0,
+            #[cfg(test)]
+            foreground_sync_targets: Vec::new(),
+            #[cfg(test)]
             foreground_release_requests: Vec::new(),
             #[cfg(test)]
             injected_foreground_is_valid: None,
@@ -1278,6 +1294,8 @@ impl AppState {
             injected_lifetime_tokens: HashMap::new(),
             #[cfg(test)]
             injected_managed_tokens: HashMap::new(),
+            #[cfg(test)]
+            injected_managed_gone_after_reads: std::cell::Cell::new(None),
             #[cfg(test)]
             injected_live_hwnds: HashSet::new(),
             #[cfg(test)]
@@ -1802,8 +1820,7 @@ pub(crate) fn merged_cleanup_window_ids(
 pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_label: &str) {
     leopardwm_platform_win32::stop_placement_mover();
     use leopardwm_platform_win32::{
-        enumerate_windows, restore_windows_moved_offscreen_and_uncloak_managed,
-        uncloak_all_managed_windows,
+        enumerate_windows, restore_windows_moved_offscreen_and_uncloak, uncloak_all_managed_windows,
     };
     use tracing::warn;
 
@@ -1819,10 +1836,7 @@ pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_l
     };
     let recovery_window_ids = merged_cleanup_window_ids(managed_window_ids, &discovered_window_ids);
 
-    match restore_windows_moved_offscreen_and_uncloak_managed(
-        &recovery_window_ids,
-        managed_window_ids,
-    ) {
+    match restore_windows_moved_offscreen_and_uncloak(&recovery_window_ids) {
         Ok(restored) => {
             if restored > 0 {
                 info!(

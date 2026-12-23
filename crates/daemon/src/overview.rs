@@ -142,16 +142,20 @@ pub(crate) fn overview_direction(command: &leopardwm_ipc::IpcCommand) -> Option<
 }
 
 impl AppState {
+    /// A move whose key binding a reload has since replaced (`binding_current`
+    /// false) transfers nothing but still completes, so the overlay stops
+    /// waiting on it and replays the keys it deferred behind the move.
     pub(crate) fn move_overview_window(
         &mut self,
         wid: u64,
         forward: bool,
         generation: u32,
+        binding_current: bool,
     ) -> leopardwm_ipc::IpcResponse {
         if !leopardwm_platform_win32::overview::is_input_session_current(generation) {
             return leopardwm_ipc::IpcResponse::Ok;
         }
-        let response = self.transfer_overview_window(wid, forward);
+        let response = self.transfer_overview_window(wid, forward, binding_current);
         if self.overview_open
             && leopardwm_platform_win32::overview::is_input_session_current(generation)
         {
@@ -173,10 +177,15 @@ impl AppState {
         response
     }
 
-    fn transfer_overview_window(&mut self, wid: u64, forward: bool) -> leopardwm_ipc::IpcResponse {
+    fn transfer_overview_window(
+        &mut self,
+        wid: u64,
+        forward: bool,
+        binding_current: bool,
+    ) -> leopardwm_ipc::IpcResponse {
         use leopardwm_ipc::IpcResponse;
 
-        if !self.overview_open || self.sticky_windows.contains(&wid) {
+        if !binding_current || !self.overview_open || self.sticky_windows.contains(&wid) {
             return IpcResponse::Ok;
         }
         let Some((monitor, source)) = self.find_window_workspace(wid) else {
@@ -377,9 +386,14 @@ impl AppState {
         Some((work_area, model))
     }
 
-    /// Capture snapshots of the focused monitor's active-workspace
-    /// windows (the ones PrintWindow can grab meaningfully). No-op unless
-    /// `[overview] render = "snapshot"`.
+    pub(crate) fn request_overview_snapshot(&self, wid: u64) {
+        if let Some(&lifetime) = self.managed_lifetime_tokens.get(&wid) {
+            let _ = leopardwm_platform_win32::snapshot::snapshot_capture(wid, lifetime);
+        }
+    }
+
+    /// Request snapshots of the focused monitor's active-workspace windows.
+    /// No-op unless `[overview] render = "snapshot"`.
     pub(crate) fn capture_overview_snapshots(&self) {
         if self.config.overview.render != crate::config::OverviewRender::Snapshot {
             return;
@@ -391,7 +405,7 @@ impl AppState {
         };
         for wid in ws.all_window_ids() {
             if !ws.is_minimized(wid) {
-                let _ = leopardwm_platform_win32::snapshot::snapshot_capture(wid);
+                self.request_overview_snapshot(wid);
             }
         }
     }
@@ -669,9 +683,7 @@ impl AppState {
         // Aborting BEFORE the model build also clears `ghost_handles`, so
         // those windows get live preview cards instead of placeholders.
         self.abort_active_ghost_transition();
-        // Snapshot mode: the active workspace's windows are still on
-        // screen — refresh their snapshots so the overlay never shows a
-        // stale frame for them.
+        // Request a best-effort refresh while active windows are still on screen.
         self.capture_overview_snapshots();
         let Some((overlay_rect, model)) = self.build_overview_model() else {
             info!("Overview not shown: no non-empty workspaces on the focused monitor");
@@ -737,14 +749,16 @@ impl AppState {
     }
 
     fn activate_overview_window_inner(&mut self, wid: u64) {
-        // Resolve the target workspace BEFORE hiding so the close
-        // animation zooms toward the activated workspace's row.
-        let target = self.find_window_workspace(wid);
-        self.hide_overview_animated(target.map(|(_, ws_idx)| ws_idx));
-        let Some((monitor, ws_idx)) = target else {
+        let Some((monitor, ws_idx)) = self.find_window_workspace(wid) else {
+            self.hide_overview_animated(None);
             tracing::debug!("Overview activate: window {} no longer managed", wid);
             return;
         };
+        let switching = ws_idx != self.active_workspace_idx(monitor);
+        if switching {
+            // The switch samples the outgoing foreground to remember floating focus.
+            self.hide_overview_animated(Some(ws_idx));
+        }
         let viewport_width = self.viewport_width_for(monitor);
         let follows_focus = self.config.behavior.fullscreen_follows_focus;
         let workspace = &mut self.workspaces.get_mut(&monitor).unwrap()[ws_idx];
@@ -752,7 +766,6 @@ impl AppState {
         if !floating {
             let _ = workspace.focus_window(wid);
         }
-        let switching = ws_idx != self.active_workspace_idx(monitor);
         self.focused_monitor = monitor;
         if switching {
             if !floating {
@@ -784,7 +797,13 @@ impl AppState {
             if !floating && !revealed {
                 workspace.ensure_focused_visible_animated(viewport_width);
             }
-            if let Err(error) = self.apply_layout_before_focus_sync() {
+            let layout = self.apply_layout_before_focus_sync();
+            let completed = matches!(
+                layout,
+                Ok(crate::layout_apply::LayoutApplyOutcome::Completed)
+            );
+            self.close_overview_for_selection(ws_idx, wid, completed);
+            if let Err(error) = layout {
                 warn!("Overview layout application failed: {}", error);
                 return;
             }
@@ -796,6 +815,34 @@ impl AppState {
             self.previous_focused_hwnd = floating.then_some(wid);
             crate::ui_sync::restore_minimized_for_focus(wid);
             self.sync_foreground_window();
+        }
+    }
+
+    fn close_overview_for_selection(&mut self, ws_idx: usize, wid: u64, layout_completed: bool) {
+        let was_open = std::mem::take(&mut self.overview_open);
+        // Hiding the foreground overlay while the tile is still cloaked can
+        // reactivate the old window and send the scroll back to its column.
+        let bridge = self.focus_placeholder.as_ref().filter(|_| {
+            was_open
+                && layout_completed
+                && self.landing_will_sync_focus(self.pending_suppress_landing_focus_resync)
+                && self.focused_workspace().is_some_and(|ws| {
+                    ws.focused_visible_window() == Some(wid)
+                        && ws.is_animating_for_row(ws.focused_row())
+                })
+                && leopardwm_platform_win32::is_placement_cloaked(wid)
+        });
+        if let Some(placeholder) = bridge {
+            self.pending_sticky_refocus = None;
+            self.overview_focus_pending = true;
+            #[cfg(test)]
+            self.foreground_sync_targets
+                .push(Some(placeholder.window_id()));
+            if let Some(overlay) = &self.overview_overlay {
+                overlay.hide_for_reveal(ws_idx, placeholder);
+            }
+        } else if let Some(overlay) = &self.overview_overlay {
+            overlay.hide_animated(Some(ws_idx));
         }
     }
 
@@ -1087,7 +1134,7 @@ mod tests {
             state.overview_open = true;
             state.previous_focused_hwnd = Some(201);
             assert!(matches!(
-                state.move_overview_window(wid, true, 1),
+                state.move_overview_window(wid, true, 1, true),
                 leopardwm_ipc::IpcResponse::Ok
             ));
             assert_eq!(state.find_window_workspace(201), Some((1, 0)));
@@ -1101,7 +1148,7 @@ mod tests {
         let mut empty = test_state();
         empty.overview_open = true;
         assert!(matches!(
-            empty.move_overview_window(999, true, 1),
+            empty.move_overview_window(999, true, 1, true),
             leopardwm_ipc::IpcResponse::Ok
         ));
         assert!(
@@ -1126,7 +1173,7 @@ mod tests {
         }
         state.overview_open = true;
         assert!(matches!(
-            state.transfer_overview_window(201, true),
+            state.transfer_overview_window(201, true, true),
             leopardwm_ipc::IpcResponse::Ok
         ));
         assert!(state.layout_transition.is_none());
@@ -1180,7 +1227,7 @@ mod tests {
                 state.previous_focused_hwnd = Some(101);
                 assert!(
                     matches!(
-                        state.transfer_overview_window(201, forward),
+                        state.transfer_overview_window(201, forward, true),
                         leopardwm_ipc::IpcResponse::Ok
                     ),
                     "{mode}"
@@ -1288,7 +1335,7 @@ mod tests {
         state.apply_layout().unwrap();
         assert!(state.last_placed_layout_rects.contains_key(&201));
         assert!(matches!(
-            state.transfer_overview_window(201, true),
+            state.transfer_overview_window(201, true, true),
             leopardwm_ipc::IpcResponse::Ok
         ));
         state.tick_animations(1000);
@@ -1306,7 +1353,7 @@ mod tests {
 
     #[test]
     fn overview_selected_window_transfer_noops_for_ineligible_or_stale_actions() {
-        for reason in ["first", "last", "closed", "sticky", "dismissed"] {
+        for reason in ["first", "last", "closed", "sticky", "dismissed", "rebound"] {
             let mut state = test_state();
             let source = if reason == "last" { 8 } else { 0 };
             add_windows(&mut state, source, &[201, 101]);
@@ -1325,7 +1372,7 @@ mod tests {
                 .map(Workspace::all_window_ids)
                 .collect();
             assert!(matches!(
-                state.transfer_overview_window(201, reason != "first"),
+                state.transfer_overview_window(201, reason != "first", reason != "rebound"),
                 leopardwm_ipc::IpcResponse::Ok
             ));
             assert_eq!(
@@ -2180,6 +2227,12 @@ mod tests {
             Some(101),
             "hide_overview must sync focus back to the workspace's focused window"
         );
+
+        state.toggle_overview();
+        state.foreground_sync_targets.clear();
+        state.activate_overview_window(0);
+        assert!(!state.overview_open);
+        assert_eq!(state.foreground_sync_targets, [Some(101)]);
     }
 
     #[test]
@@ -2233,6 +2286,9 @@ mod tests {
                             failed: false,
                             unreadable: false,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
+                            actual_visible_from_dwm: false,
                         }],
                     },
                 },

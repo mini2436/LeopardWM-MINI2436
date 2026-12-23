@@ -25,7 +25,7 @@ pub(crate) struct SubscribeStartup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusFollowsMouseTarget {
-    Window(u64),
+    Window(u64, u64),
     EmptyMonitor(MonitorId),
 }
 
@@ -49,12 +49,14 @@ pub(crate) enum DaemonEvent {
         responder: oneshot::Sender<SubscribeStartup>,
     },
     WindowEvent(WindowEvent),
-    Hotkey(HotkeyEvent),
+    /// A hotkey the keyboard hook matched, the foreground window when it was
+    /// pressed, and the binding generation of the binds that matched it.
+    Hotkey(HotkeyEvent, Option<u64>, u64),
     RecordedHotkey {
         modifiers: Modifiers,
         vk: u32,
     },
-    Gesture(GestureEvent),
+    Gesture(GestureEvent, Option<u64>),
     Tray(tray::TrayEvent),
     Settings(settings::SettingsEvent),
     /// An animation frame was applied by the worker thread.

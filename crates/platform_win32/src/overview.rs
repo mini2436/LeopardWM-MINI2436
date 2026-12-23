@@ -41,10 +41,14 @@ pub enum OverviewEvent {
     SwitchWorkspace(usize),
     /// Close the given window; the overview stays open.
     CloseWindow(u64),
+    /// Move the window one workspace. `generation` is the input session and
+    /// `binding_generation` the keyboard hook's binds that mapped the key, so
+    /// the daemon can tell a move a reload has since unbound from a current one.
     MoveWindow {
         window_id: u64,
         forward: bool,
         generation: u32,
+        binding_generation: Option<u64>,
     },
     /// Dismiss the overview without acting (Esc, backdrop click, focus loss).
     Dismissed { cycle: u64 },
@@ -87,19 +91,42 @@ const OVERVIEW_NOOP: u16 = 0x102;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverviewInput {
-    Action(OverviewAction),
+    /// A mapped hotkey, with the binding generation the keyboard hook decided
+    /// it under.
+    Action(OverviewAction, u64),
     Key(u16),
 }
 
 impl OverviewInput {
     pub(crate) fn key(self) -> u16 {
         match self {
-            Self::Action(OverviewAction::Navigate(direction)) => direction.key(),
-            Self::Action(OverviewAction::MoveUp) => OVERVIEW_MOVE_UP,
-            Self::Action(OverviewAction::MoveDown) => OVERVIEW_MOVE_DOWN,
-            Self::Action(OverviewAction::Noop) => OVERVIEW_NOOP,
+            Self::Action(OverviewAction::Navigate(direction), _) => direction.key(),
+            Self::Action(OverviewAction::MoveUp, _) => OVERVIEW_MOVE_UP,
+            Self::Action(OverviewAction::MoveDown, _) => OVERVIEW_MOVE_DOWN,
+            Self::Action(OverviewAction::Noop, _) => OVERVIEW_NOOP,
             Self::Key(key) => key,
         }
+    }
+
+    fn binding_generation(self) -> Option<u64> {
+        match self {
+            Self::Action(_, generation) => Some(generation),
+            Self::Key(_) => None,
+        }
+    }
+}
+
+/// A key in the overlay's input queue. `binding` is the binding generation a
+/// mapped hotkey was decided under; native keys carry none and are never stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputKey {
+    key: u16,
+    binding: Option<u64>,
+}
+
+impl From<u16> for InputKey {
+    fn from(key: u16) -> Self {
+        Self { key, binding: None }
     }
 }
 
@@ -145,7 +172,12 @@ impl OverviewInputSession {
             .is_some_and(|target| target.generation == generation)
     }
 
-    fn posted_key(&self, visible: bool, target: OverviewInputTarget, key: u16) -> Option<u16> {
+    fn posted_key(
+        &self,
+        visible: bool,
+        target: OverviewInputTarget,
+        key: InputKey,
+    ) -> Option<InputKey> {
         (visible && self.target() == Some(target)).then_some(key)
     }
 }
@@ -173,20 +205,30 @@ fn release_input() {
     crate::keyboard_hook::clear_overview_press_ownership();
 }
 
+/// WPARAM holds the key in its low 16 bits and a mapped hotkey's binding
+/// generation above them. Binding generations start at 1, so 0 marks a native
+/// key. LPARAM holds the input session generation.
+const BINDING_SHIFT: u32 = 16;
+
 fn encode_input(target: OverviewInputTarget, input: OverviewInput) -> (WPARAM, LPARAM) {
+    let binding = input.binding_generation().unwrap_or(0) as usize;
     (
-        WPARAM(usize::from(input.key())),
+        WPARAM(usize::from(input.key()) | (binding << BINDING_SHIFT)),
         LPARAM(target.generation as isize),
     )
 }
 
-fn decode_input(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> (OverviewInputTarget, u16) {
+fn decode_input(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> (OverviewInputTarget, InputKey) {
+    let binding = (wparam.0 >> BINDING_SHIFT) as u64;
     (
         OverviewInputTarget {
             hwnd: hwnd.0 as isize,
             generation: lparam.0 as u32,
         },
-        wparam.0 as u16,
+        InputKey {
+            key: wparam.0 as u16,
+            binding: (binding != 0).then_some(binding),
+        },
     )
 }
 
@@ -392,6 +434,7 @@ const WM_OVERVIEW_START_ANIM: u32 = WM_USER + 6;
 
 const WM_OVERVIEW_NAVIGATE: u32 = WM_USER + 7;
 const WM_OVERVIEW_REPLAY_INPUT: u32 = WM_USER + 8;
+const WM_OVERVIEW_SNAPSHOT_READY: u32 = WM_USER + 9;
 
 const ANIM_TIMER_ID: usize = 1;
 
@@ -561,12 +604,16 @@ struct OverviewState {
     model: OverviewModel,
     visible: bool,
     cycle: u64,
+    snapshot_repaint_pending: Option<u64>,
+    alpha_render_generation: u64,
+    alpha_snapshot_generation: u64,
+    accent_render_generation: u64,
     window_rect: Rect,
     hovered: Option<(usize, usize)>,
     selected: Option<(usize, usize)>,
     input_generation: Option<u32>,
     pending_move: bool,
-    deferred_keys: VecDeque<u16>,
+    deferred_keys: VecDeque<InputKey>,
     mouse_tracking_armed: bool,
     backdrop: BackdropMode,
     event_tx: Option<mpsc::Sender<OverviewEvent>>,
@@ -640,6 +687,16 @@ struct HoverCache {
     h: i32,
 }
 
+struct AccentFrame {
+    model: OverviewModel,
+    selected: Option<(usize, usize)>,
+    rect: Rect,
+    mode: BackdropMode,
+    thumb_wids: HashSet<u64>,
+    cycle: u64,
+    generation: u64,
+}
+
 /// A hover cache built from the show-time chrome render plus the state
 /// snapshot it reflects. [`adopt_pending_hover_cache`] installs it at
 /// open-settle only when the snapshot still matches the live state — a
@@ -679,6 +736,10 @@ static STATE: LazyLock<Mutex<OverviewState>> = LazyLock::new(|| {
         model: OverviewModel::default(),
         visible: false,
         cycle: 0,
+        snapshot_repaint_pending: None,
+        alpha_render_generation: 0,
+        alpha_snapshot_generation: 0,
+        accent_render_generation: 0,
         window_rect: Rect::new(0, 0, 0, 0),
         hovered: None,
         selected: None,
@@ -709,6 +770,37 @@ fn send_event(event: OverviewEvent) {
     let tx = state().event_tx.clone();
     if let Some(tx) = tx {
         let _ = tx.send(event);
+    }
+}
+
+pub(crate) fn snapshot_completed() {
+    post_snapshot_repaint(true);
+}
+
+fn post_snapshot_repaint(snapshot_only: bool) {
+    let Some(target) = INPUT_SESSION.target() else {
+        return;
+    };
+    let mut s = state();
+    if INPUT_SESSION.target() != Some(target) {
+        return;
+    }
+    let Some(cycle) = s.queue_snapshot_repaint(snapshot_only) else {
+        return;
+    };
+    let hwnd = HWND(target.hwnd as *mut c_void);
+    crate::window_ops::record_post_message("overview::snapshot_ready", hwnd);
+    if unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_OVERVIEW_SNAPSHOT_READY,
+            WPARAM(0),
+            LPARAM(cycle as isize),
+        )
+    }
+    .is_err()
+    {
+        s.snapshot_repaint_pending = None;
     }
 }
 
@@ -780,7 +872,8 @@ unsafe fn set_backdrop_accent(hwnd: HWND, accent_state: u32, opacity: Option<u8>
     else {
         return false;
     };
-    let set_attr: SetWindowCompositionAttributeFn = std::mem::transmute(proc_addr);
+    let set_window_composition_attribute: SetWindowCompositionAttributeFn =
+        std::mem::transmute(proc_addr);
     let mut policy = AccentPolicy {
         accent_state,
         accent_flags: 0,
@@ -792,7 +885,8 @@ unsafe fn set_backdrop_accent(hwnd: HWND, accent_state: u32, opacity: Option<u8>
         pv_data: std::ptr::addr_of_mut!(policy).cast(),
         cb_data: std::mem::size_of::<AccentPolicy>(),
     };
-    set_attr(hwnd, &mut data).as_bool()
+    crate::window_ops::record_set_window_composition_attribute("overview::backdrop_accent", hwnd);
+    set_window_composition_attribute(hwnd, &mut data).as_bool()
 }
 
 /// Try acrylic, then blur, and use the layered fallback if both fail.
@@ -1047,6 +1141,7 @@ unsafe fn update_mask_window(hwnd: HWND, rect: Rect, caps: &[CornerCap]) {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
+    crate::window_ops::record_update_layered_window("overview::mask_paint", hwnd);
     let _ = UpdateLayeredWindow(
         hwnd,
         Some(hdc_screen),
@@ -1495,6 +1590,10 @@ impl OverviewOverlay {
             s.visible = false;
             s.anim = None;
         }
+        self.finish_instant_hide();
+    }
+
+    fn finish_instant_hide(&self) {
         sync_mask();
         crate::window_ops::record_show_window("overview::hide", self.hwnd);
         unsafe {
@@ -1515,18 +1614,30 @@ impl OverviewOverlay {
     /// other rows and chrome fade out while thumbnails return to their
     /// would-be window rects. The daemon may focus/switch underneath the glide.
     ///
-    /// Falls back to [`Self::hide`] when there is nothing to animate
+    /// Hides immediately when there is nothing to animate
     /// (`anim_ms == 0` or no live thumbnails); no-op if already closing.
     pub fn hide_animated(&self, target_workspace: Option<usize>) {
-        release_input();
-        let start = {
-            let mut s = state();
-            if !s.visible {
-                return;
+        self.close_with_handoff(target_workspace, |_| {});
+    }
+
+    /// Keep Windows from activating the previous window when Overview hides
+    /// before the selection has scrolled on screen. Never take foreground
+    /// back from a window the user has switched to in the meantime.
+    pub fn hide_for_reveal(
+        &self,
+        workspace: usize,
+        placeholder: &crate::focus_placeholder::FocusPlaceholder,
+    ) {
+        self.close_with_handoff(Some(workspace), |rect| {
+            if let Err(error) = placeholder.release_foreground(self.hwnd.0 as u64, rect) {
+                tracing::warn!("Overview foreground handoff failed: {error}");
             }
-            start_close(&mut s, target_workspace, false)
-        };
-        match start {
+        });
+    }
+
+    fn close_with_handoff(&self, target_workspace: Option<usize>, handoff: impl FnOnce(Rect)) {
+        release_input();
+        match begin_daemon_close(&STATE, target_workspace, handoff) {
             CloseStart::Started => {
                 // Rebuild faded copies from the full frame retained at open-settle.
                 // Ticks skip step blits until the copies exist, avoiding a timer race.
@@ -1545,7 +1656,7 @@ impl OverviewOverlay {
                 }
             }
             CloseStart::AlreadyClosing => {}
-            CloseStart::NotAnimatable => self.hide(),
+            CloseStart::NotAnimatable => self.finish_instant_hide(),
         }
     }
 }
@@ -1585,6 +1696,7 @@ fn apply_model_update(s: &mut OverviewState, model: OverviewModel) -> bool {
     if s.model == model {
         return false;
     }
+    s.invalidate_accent_frame();
     let prev_wid = s.selection_window_id();
     let hover_wid = s
         .hovered
@@ -1627,6 +1739,33 @@ enum CloseStart {
     /// Nothing to animate (`anim_ms == 0` or no registered gliders):
     /// the caller closes instantly instead.
     NotAnimatable,
+}
+
+fn begin_daemon_close(
+    shared: &Mutex<OverviewState>,
+    target_workspace: Option<usize>,
+    handoff: impl FnOnce(Rect),
+) -> CloseStart {
+    let (start, rect) = {
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.visible {
+            return CloseStart::AlreadyClosing;
+        }
+        let start = start_close(&mut s, target_workspace, false);
+        match start {
+            CloseStart::AlreadyClosing => return start,
+            CloseStart::NotAnimatable => {
+                s.visible = false;
+                s.anim = None;
+            }
+            CloseStart::Started => {}
+        }
+        (start, s.window_rect)
+    };
+    // The handoff can synchronously re-enter user_close via WM_KILLFOCUS.
+    // It must see a committed close and be able to acquire the state lock.
+    handoff(rect);
+    start
 }
 
 /// Install a Closing [`AnimState`] toward `target_workspace`'s row
@@ -2079,6 +2218,84 @@ enum OverviewInputResult {
 }
 
 impl OverviewState {
+    fn supersede_accent_frame(&mut self) {
+        self.accent_render_generation = self.accent_render_generation.wrapping_add(1);
+    }
+
+    fn invalidate_accent_frame(&mut self) {
+        self.needs_full_render = true;
+        self.supersede_accent_frame();
+    }
+
+    fn begin_accent_frame(&mut self) -> AccentFrame {
+        self.supersede_accent_frame();
+        AccentFrame {
+            model: self.model.clone(),
+            selected: self.selected,
+            rect: self.window_rect,
+            mode: self.backdrop,
+            thumb_wids: self.thumbnails.keys().copied().collect(),
+            cycle: self.cycle,
+            generation: self.accent_render_generation,
+        }
+    }
+
+    fn accept_accent_frame(&mut self, frame: &AccentFrame) -> bool {
+        let current = self.visible
+            && self.cycle == frame.cycle
+            && self.accent_render_generation == frame.generation
+            && self.model == frame.model
+            && self.selected == frame.selected
+            && self.window_rect == frame.rect
+            && self.backdrop == frame.mode
+            && self.thumbnails.len() == frame.thumb_wids.len()
+            && self
+                .thumbnails
+                .keys()
+                .all(|wid| frame.thumb_wids.contains(wid))
+            && !(self.anim.is_some() && !self.chrome_steps.is_empty());
+        if !current && self.visible {
+            self.needs_full_render = true;
+        }
+        current
+    }
+
+    fn queue_snapshot_repaint(&mut self, snapshot_only: bool) -> Option<u64> {
+        if is_closing_state(self)
+            || (snapshot_only
+                && !self
+                    .model
+                    .rows
+                    .iter()
+                    .any(|row| row.cards.iter().any(|card| card.snapshot)))
+            || self.snapshot_repaint_pending == Some(self.cycle)
+        {
+            return None;
+        }
+        self.snapshot_repaint_pending = Some(self.cycle);
+        Some(self.cycle)
+    }
+
+    fn take_snapshot_repaint(&mut self, cycle: u64) -> bool {
+        if self.snapshot_repaint_pending != Some(cycle) {
+            return false;
+        }
+        self.snapshot_repaint_pending = None;
+        self.cycle == cycle && !is_closing_state(self)
+    }
+
+    fn alpha_render_superseded(
+        &self,
+        cycle: u64,
+        generation: u64,
+        snapshot_generation: u64,
+        rendered_snapshot: bool,
+    ) -> bool {
+        self.visible
+            && (self.cycle != cycle || self.alpha_render_generation != generation)
+            && (rendered_snapshot || self.alpha_snapshot_generation != snapshot_generation)
+    }
+
     fn is_current_cycle(&self, cycle: u64) -> bool {
         self.cycle == cycle
     }
@@ -2089,7 +2306,11 @@ impl OverviewState {
         self.deferred_keys.clear();
     }
 
-    fn move_window_event(&mut self, forward: bool) -> Option<OverviewEvent> {
+    fn move_window_event(
+        &mut self,
+        forward: bool,
+        binding_generation: Option<u64>,
+    ) -> Option<OverviewEvent> {
         if is_closing_state(self) {
             return None;
         }
@@ -2100,6 +2321,7 @@ impl OverviewState {
             window_id,
             forward,
             generation,
+            binding_generation,
         })
     }
 
@@ -2121,11 +2343,16 @@ impl OverviewState {
         let previous_selection = self.selected;
         let model_changed = apply_model_update(self, model);
         self.selected = locate_card(&self.model, wid).or(self.selected);
+        let selection_changed = self.selected != previous_selection;
+        if selection_changed && !model_changed {
+            self.invalidate_accent_frame();
+        }
         self.pending_move = false;
-        Some(model_changed || self.selected != previous_selection)
+        Some(model_changed || selection_changed)
     }
 
-    fn handle_input(&mut self, vk: u16) -> OverviewInputResult {
+    fn handle_input(&mut self, input: impl Into<InputKey>) -> OverviewInputResult {
+        let InputKey { key: vk, binding } = input.into();
         if is_closing_state(self) || self.input_generation.is_none() {
             return OverviewInputResult::Consumed;
         }
@@ -2140,12 +2367,19 @@ impl OverviewState {
         if !supported {
             return OverviewInputResult::Pass;
         }
+        // A mapped action whose binds a reload has replaced is dropped, whether
+        // it is fresh from the hook or replayed after a pending move.
+        if binding.is_some_and(|generation| {
+            generation != crate::keyboard_hook::current_binding_generation()
+        }) {
+            return OverviewInputResult::Consumed;
+        }
         if self.pending_move {
-            self.deferred_keys.push_back(vk);
+            self.deferred_keys.push_back(InputKey { key: vk, binding });
             return OverviewInputResult::Consumed;
         }
         let event = if vk == OVERVIEW_MOVE_UP || vk == OVERVIEW_MOVE_DOWN {
-            self.move_window_event(vk == OVERVIEW_MOVE_DOWN)
+            self.move_window_event(vk == OVERVIEW_MOVE_DOWN, binding)
         } else if vk == VK_RETURN.0 {
             self.activation_event()
         } else if (0x31..=0x39).contains(&vk) {
@@ -2162,8 +2396,8 @@ impl OverviewState {
         event.map_or(OverviewInputResult::Consumed, OverviewInputResult::Event)
     }
 
-    fn next_input(&mut self, input: &mut Option<u16>) -> Option<OverviewInputResult> {
-        if *input == Some(VK_ESCAPE.0) {
+    fn next_input(&mut self, input: &mut Option<InputKey>) -> Option<OverviewInputResult> {
+        if input.is_some_and(|input| input.key == VK_ESCAPE.0) {
             return input.take().map(|key| self.handle_input(key));
         }
         self.next_deferred_input()
@@ -2253,11 +2487,11 @@ fn next_selection(model: &OverviewModel, ri: usize, ci: usize, key: u16) -> Opti
     }
 }
 
-fn handle_key_down(hwnd: HWND, vk: u16) -> bool {
-    dispatch_pending_input(hwnd, Some(vk))
+fn handle_key_down(hwnd: HWND, key: InputKey) -> bool {
+    dispatch_pending_input(hwnd, Some(key))
 }
 
-fn dispatch_pending_input(hwnd: HWND, mut input: Option<u16>) -> bool {
+fn dispatch_pending_input(hwnd: HWND, mut input: Option<InputKey>) -> bool {
     let mut consumed = true;
     loop {
         let result = state().next_input(&mut input);
@@ -2395,6 +2629,12 @@ unsafe extern "system" fn overview_wnd_proc(
             paint_frame(hwnd);
             LRESULT(0)
         }
+        WM_OVERVIEW_SNAPSHOT_READY => {
+            if state().take_snapshot_repaint(lparam.0 as u64) {
+                render_overlay(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_OVERVIEW_REPLAY_INPUT => {
             let generation = lparam.0 as u32;
             if !is_input_session_current(generation) {
@@ -2412,7 +2652,7 @@ unsafe extern "system" fn overview_wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if handle_key_down(hwnd, wparam.0 as u16) {
+            if handle_key_down(hwnd, InputKey::from(wparam.0 as u16)) {
                 LRESULT(0)
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2483,23 +2723,51 @@ fn render_overlay(hwnd: HWND) {
         // Model/selection changed: the cached working frame is stale —
         // the next WM_PAINT must re-render (and rebuild the cache)
         // instead of re-blitting it.
-        state().needs_full_render = true;
+        {
+            let mut s = state();
+            s.invalidate_accent_frame();
+        }
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         return;
     }
-    let (model, hovered, selected, rect) = {
-        let s = state();
+    let (model, hovered, selected, rect, cycle, generation, snapshot_generation, rendered_snapshot) = {
+        let mut s = state();
         if !s.visible {
             return;
         }
-        (s.model.clone(), s.hovered, s.selected, s.window_rect)
+        s.alpha_render_generation = s.alpha_render_generation.wrapping_add(1);
+        let rendered_snapshot = s
+            .model
+            .rows
+            .iter()
+            .any(|row| row.cards.iter().any(|card| card.snapshot));
+        if rendered_snapshot {
+            s.alpha_snapshot_generation = s.alpha_snapshot_generation.wrapping_add(1);
+        }
+        (
+            s.model.clone(),
+            s.hovered,
+            s.selected,
+            s.window_rect,
+            s.cycle,
+            s.alpha_render_generation,
+            s.alpha_snapshot_generation,
+            rendered_snapshot,
+        )
     };
     if rect.width <= 0 || rect.height <= 0 {
         return;
     }
     unsafe { render_and_update(hwnd, rect, &model, hovered, selected) }
+    let needs_redraw = {
+        let s = state();
+        s.alpha_render_superseded(cycle, generation, snapshot_generation, rendered_snapshot)
+    };
+    if needs_redraw {
+        post_snapshot_repaint(false);
+    }
 }
 
 /// A frame rendered into a premultiplied 32bpp top-down DIB, selected
@@ -3021,69 +3289,75 @@ unsafe fn paint_frame(hwnd: HWND) {
         let _ = EndPaint(hwnd, &ps);
         return;
     }
-    let (model, selected, rect, mode, visible, thumb_wids) = {
-        let s = state();
-        (
-            s.model.clone(),
-            s.selected,
-            s.window_rect,
-            s.backdrop,
-            s.visible,
-            s.thumbnails.keys().copied().collect::<HashSet<u64>>(),
-        )
+    let (frame, visible) = {
+        let mut s = state();
+        (s.begin_accent_frame(), s.visible)
     };
-    if visible && mode != BackdropMode::AlphaDim && rect.width > 0 && rect.height > 0 {
+    let mut repaint = false;
+    if visible
+        && frame.mode != BackdropMode::AlphaDim
+        && frame.rect.width > 0
+        && frame.rect.height > 0
+    {
         // The cache base must be hover-free: the live hover is re-applied
         // as a card repaint inside install_hover_cache_and_blit.
         let input = FrameInput {
-            model: &model,
+            model: &frame.model,
             hovered: None,
-            selected,
-            mode,
-            thumb_wids: &thumb_wids,
+            selected: frame.selected,
+            mode: frame.mode,
+            thumb_wids: &frame.thumb_wids,
         };
-        if let Some(cache) = build_hover_cache(rect.width, rect.height, &input) {
-            install_hover_cache_and_blit(hdc, cache);
+        if let Some(cache) = build_hover_cache(frame.rect.width, frame.rect.height, &input) {
+            repaint = install_hover_cache_and_blit(hdc, cache, &frame);
         }
     }
     let _ = EndPaint(hwnd, &ps);
+    if repaint {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 /// Install a freshly-built hover cache, re-apply the live hover state
 /// (the cache base is hover-free), and blit the working frame — all
 /// under one state lock so a concurrent hide can't free it mid-blit.
-unsafe fn install_hover_cache_and_blit(hdc: HDC, mut cache: HoverCache) {
-    let stale = {
-        let mut guard = state();
-        let s = &mut *guard;
-        if s.visible {
-            if let Some(card) = s
-                .hovered
-                .and_then(|(ri, ci)| s.model.rows.get(ri)?.cards.get(ci))
-            {
-                let covered = body_is_covered(card, &s.thumbnails);
-                repaint_card_in_cache(&mut cache, card, true, covered, s.model.accent_bgr);
-            }
-            let _ = BitBlt(
-                hdc,
-                0,
-                0,
-                cache.w,
-                cache.h,
-                Some(HDC(cache.work_dc as *mut c_void)),
-                0,
-                0,
-                SRCCOPY,
-            );
-            s.needs_full_render = false;
-            s.hover_cache.replace(cache)
-        } else {
-            // Hidden while rendering: don't resurrect 28MB of cache.
-            Some(cache)
-        }
-    };
+unsafe fn install_hover_cache_and_blit(hdc: HDC, cache: HoverCache, frame: &AccentFrame) -> bool {
+    let (stale, repaint) = install_hover_cache_locked(&mut state(), hdc, cache, frame);
     if let Some(old) = stale {
         free_hover_cache(old);
+    }
+    repaint
+}
+
+unsafe fn install_hover_cache_locked(
+    s: &mut OverviewState,
+    hdc: HDC,
+    mut cache: HoverCache,
+    frame: &AccentFrame,
+) -> (Option<HoverCache>, bool) {
+    if s.accept_accent_frame(frame) {
+        if let Some(card) = s
+            .hovered
+            .and_then(|(ri, ci)| s.model.rows.get(ri)?.cards.get(ci))
+        {
+            let covered = body_is_covered(card, &s.thumbnails);
+            repaint_card_in_cache(&mut cache, card, true, covered, s.model.accent_bgr);
+        }
+        let _ = BitBlt(
+            hdc,
+            0,
+            0,
+            cache.w,
+            cache.h,
+            Some(HDC(cache.work_dc as *mut c_void)),
+            0,
+            0,
+            SRCCOPY,
+        );
+        s.needs_full_render = false;
+        (s.hover_cache.replace(cache), false)
+    } else {
+        (Some(cache), s.visible)
     }
 }
 
@@ -3166,6 +3440,7 @@ fn adopt_pending_hover_cache() -> bool {
             return false;
         };
         if pending_matches_state(&p, &s) {
+            s.supersede_accent_frame();
             s.needs_full_render = false;
             (s.hover_cache.replace(p.cache), true)
         } else {
@@ -3326,6 +3601,7 @@ unsafe fn render_and_update(
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
+    crate::window_ops::record_update_layered_window("overview::frame_paint", hwnd);
     let _ = UpdateLayeredWindow(
         hwnd,
         Some(dib.hdc_screen),
@@ -4084,18 +4360,21 @@ mod tests {
             (OverviewInput::Key(VK_RETURN.0), VK_RETURN.0),
             (OverviewInput::Key(0x31), 0x31),
             (
-                OverviewInput::Action(OverviewAction::Navigate(OverviewDirection::Right)),
+                OverviewInput::Action(OverviewAction::Navigate(OverviewDirection::Right), 9),
                 VK_RIGHT.0,
             ),
             (
-                OverviewInput::Action(OverviewAction::MoveUp),
+                OverviewInput::Action(OverviewAction::MoveUp, 9),
                 OVERVIEW_MOVE_UP,
             ),
             (
-                OverviewInput::Action(OverviewAction::MoveDown),
+                OverviewInput::Action(OverviewAction::MoveDown, (1 << 40) + 3),
                 OVERVIEW_MOVE_DOWN,
             ),
-            (OverviewInput::Action(OverviewAction::Noop), OVERVIEW_NOOP),
+            (
+                OverviewInput::Action(OverviewAction::Noop, 9),
+                OVERVIEW_NOOP,
+            ),
         ];
         let round_trip = |target: OverviewInputTarget, input| {
             let (wparam, lparam) = encode_input(target, input);
@@ -4105,8 +4384,13 @@ mod tests {
         };
         for (input, expected) in inputs {
             let (target, key) = round_trip(queued_target, input);
-            assert_eq!(key, expected);
-            assert_eq!(session.posted_key(s.visible, target, key), Some(expected));
+            assert_eq!(key.key, expected);
+            assert_eq!(
+                key.binding,
+                input.binding_generation(),
+                "the binding generation rides with the key; native keys carry none"
+            );
+            assert_eq!(session.posted_key(s.visible, target, key), Some(key));
             round_trip(
                 OverviewInputTarget {
                     hwnd: 42,
@@ -4129,13 +4413,58 @@ mod tests {
 
         session.acquire(42);
         let reopened_target = session.target().unwrap();
-        for (input, expected) in inputs {
+        for (input, _) in inputs {
             let (target, key) = round_trip(queued_target, input);
             assert_eq!(session.posted_key(s.visible, target, key), None);
             let (target, key) = round_trip(reopened_target, input);
-            assert_eq!(session.posted_key(s.visible, target, key), Some(expected));
+            assert_eq!(session.posted_key(s.visible, target, key), Some(key));
             assert_eq!(session.posted_key(false, target, key), None);
         }
+    }
+
+    #[test]
+    fn alpha_snapshot_repaints_after_an_older_render_finishes_last() {
+        let mut model = glide_model(0);
+        model.rows[0].cards[0].snapshot = true;
+        let mut s = overlay_state(model);
+        s.backdrop = BackdropMode::AlphaDim;
+        s.alpha_render_generation = 2;
+        s.alpha_snapshot_generation = 1;
+        assert!(!s.alpha_render_superseded(0, 2, 1, true));
+        assert!(s.alpha_render_superseded(0, 1, 1, true));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(0));
+        assert!(s.take_snapshot_repaint(0));
+        s.visible = false;
+        assert!(!s.alpha_render_superseded(0, 1, 1, true));
+        s.visible = true;
+        s.cycle = 1;
+        s.model.rows[0].cards[0].snapshot = false;
+        assert!(s.alpha_render_superseded(0, 2, 1, true));
+        assert_eq!(s.queue_snapshot_repaint(true), None);
+        assert_eq!(s.queue_snapshot_repaint(false), Some(1));
+        assert!(s.take_snapshot_repaint(1));
+        assert!(!s.alpha_render_superseded(1, 1, 1, false));
+        assert!(s.alpha_render_superseded(1, 1, 0, false));
+    }
+
+    #[test]
+    fn snapshot_repaints_coalesce_and_do_not_cross_cycles() {
+        let mut model = glide_model(0);
+        model.rows[0].cards[0].snapshot = true;
+        let mut s = overlay_state(model);
+        assert_eq!(s.queue_snapshot_repaint(true), Some(0));
+        assert_eq!(s.queue_snapshot_repaint(true), None);
+        assert!(s.take_snapshot_repaint(0));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(0));
+        s.visible = false;
+        assert!(!s.take_snapshot_repaint(0));
+        assert_eq!(s.queue_snapshot_repaint(true), None);
+        s.cycle = 1;
+        s.visible = true;
+        assert_eq!(s.queue_snapshot_repaint(true), Some(1));
+        assert!(!s.take_snapshot_repaint(0));
+        assert!(s.take_snapshot_repaint(1));
+        assert_eq!(s.queue_snapshot_repaint(true), Some(1));
     }
 
     #[test]
@@ -4191,11 +4520,12 @@ mod tests {
             s.selected = Some((0, 0));
             assert!(s.move_selection(VK_DOWN.0));
             assert_eq!(
-                s.move_window_event(forward),
+                s.move_window_event(forward, None),
                 Some(OverviewEvent::MoveWindow {
                     window_id: 17,
                     forward,
                     generation: 1,
+                    binding_generation: None,
                 })
             );
             let mut refreshed = s.model.clone();
@@ -4211,9 +4541,9 @@ mod tests {
             refreshed.rows[0].cards.clear();
             assert!(apply_model_update(&mut s, refreshed));
             assert_eq!(s.selection_window_id(), None);
-            assert_eq!(s.move_window_event(forward), None);
+            assert_eq!(s.move_window_event(forward, None), None);
             s.visible = false;
-            assert_eq!(s.move_window_event(forward), None);
+            assert_eq!(s.move_window_event(forward, None), None);
         }
     }
 
@@ -4227,7 +4557,8 @@ mod tests {
                 OverviewInputResult::Event(OverviewEvent::MoveWindow {
                     window_id: 7,
                     forward: true,
-                    generation: 1
+                    generation: 1,
+                    binding_generation: None
                 })
             );
             assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
@@ -4238,7 +4569,7 @@ mod tests {
             other.window_id = 8;
             model.rows[0].cards.insert(0, other);
             if cancel {
-                let mut escape = Some(VK_ESCAPE.0);
+                let mut escape = Some(VK_ESCAPE.0.into());
                 assert_eq!(s.next_input(&mut escape), Some(OverviewInputResult::Close));
             }
             assert_eq!(s.complete_window_move(model, 7, 1).is_some(), !cancel);
@@ -4267,6 +4598,140 @@ mod tests {
         let mut s = overlay_state(model);
         s.selected = Some((0, 0));
         s
+    }
+
+    #[test]
+    fn model_and_move_publication_dirty_cache_and_reject_old_frame() {
+        unsafe fn build(frame: &AccentFrame, w: i32, h: i32) -> HoverCache {
+            let input = FrameInput {
+                model: &frame.model,
+                hovered: None,
+                selected: frame.selected,
+                mode: frame.mode,
+                thumb_wids: &frame.thumb_wids,
+            };
+            build_hover_cache(w, h, &input).unwrap()
+        }
+
+        unsafe fn sentinel(target: HDC, source: HDC) -> COLORREF {
+            let source_pixel = GetPixel(source, 0, 0);
+            assert_ne!(source_pixel, COLORREF(u32::MAX));
+            let rop = if source_pixel == COLORREF(0) {
+                WHITENESS
+            } else {
+                BLACKNESS
+            };
+            assert!(PatBlt(target, 0, 0, 16, 16, rop).as_bool());
+            let pixel = GetPixel(target, 0, 0);
+            assert_ne!(pixel, source_pixel);
+            pixel
+        }
+
+        unsafe {
+            for (model_update, selection_change) in [(true, false), (false, false), (false, true)] {
+                let mut s = three_card_state();
+                s.window_rect = Rect::new(0, 0, 640, 480);
+                let old_frame = s.begin_accent_frame();
+                let existing = build(&old_frame, 640, 480);
+                let old_dc = existing.work_dc;
+                s.hover_cache = Some(existing);
+                s.needs_full_render = false;
+                let old_generation = s.accent_render_generation;
+                let stale = build(&old_frame, 640, 480);
+                let target = build(&old_frame, 16, 16);
+                let target_dc = HDC(target.work_dc as *mut c_void);
+                let before = sentinel(target_dc, HDC(stale.work_dc as *mut c_void));
+
+                if model_update {
+                    let mut model = s.model.clone();
+                    model.rows[0].cards[0].title = "Updated title".into();
+                    assert!(apply_model_update(&mut s, model));
+                } else {
+                    assert!(matches!(
+                        s.handle_input(OVERVIEW_MOVE_UP),
+                        OverviewInputResult::Event(_)
+                    ));
+                    let mut model = s.model.clone();
+                    if !selection_change {
+                        model.rows[0].cards[0].title = "Updated title".into();
+                    }
+                    assert_eq!(
+                        s.complete_window_move(model, if selection_change { 8 } else { 7 }, 1),
+                        Some(true)
+                    );
+                }
+                assert!(
+                    s.needs_full_render,
+                    "publication must dirty the settled cache before render_overlay"
+                );
+                assert_ne!(s.accent_render_generation, old_generation);
+                let (discard, repaint) =
+                    install_hover_cache_locked(&mut s, target_dc, stale, &old_frame);
+                assert!(
+                    repaint,
+                    "a rejected visible frame must request another paint"
+                );
+                assert_eq!(s.hover_cache.as_ref().unwrap().work_dc, old_dc);
+                assert!(s.needs_full_render);
+                assert_eq!(GetPixel(target_dc, 0, 0), before);
+                free_hover_cache(discard.unwrap());
+
+                let current = s.begin_accent_frame();
+                let replacement = build(&current, 640, 480);
+                let replacement_dc = replacement.work_dc;
+                let expected = GetPixel(HDC(replacement_dc as *mut c_void), 0, 0);
+                assert_ne!(expected, before);
+                let (discard, repaint) =
+                    install_hover_cache_locked(&mut s, target_dc, replacement, &current);
+                assert!(!repaint);
+                assert!(!s.needs_full_render);
+                assert_eq!(s.hover_cache.as_ref().unwrap().work_dc, replacement_dc);
+                assert_eq!(GetPixel(target_dc, 0, 0), expected);
+                free_hover_cache(discard.unwrap());
+
+                for (visible, newer_frame, reopen) in [
+                    (true, true, false),
+                    (false, false, false),
+                    (true, false, true),
+                ] {
+                    s.visible = true;
+                    let late_frame = s.begin_accent_frame();
+                    let late = build(&late_frame, 640, 480);
+                    let before = sentinel(target_dc, HDC(late.work_dc as *mut c_void));
+                    if newer_frame {
+                        s.begin_accent_frame();
+                    }
+                    if reopen {
+                        s.cycle += 1;
+                    }
+                    s.visible = visible;
+                    let (discard, repaint) =
+                        install_hover_cache_locked(&mut s, target_dc, late, &late_frame);
+                    assert_eq!(repaint, visible);
+                    assert_eq!(s.hover_cache.as_ref().unwrap().work_dc, replacement_dc);
+                    assert_eq!(GetPixel(target_dc, 0, 0), before);
+                    free_hover_cache(discard.unwrap());
+                }
+                free_hover_cache(s.hover_cache.take().unwrap());
+                free_hover_cache(target);
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_model_and_move_leave_accent_cache_valid() {
+        let mut s = three_card_state();
+        s.needs_full_render = false;
+        let generation = s.accent_render_generation;
+        let model = s.model.clone();
+        assert!(!apply_model_update(&mut s, model.clone()));
+        assert!(matches!(
+            s.handle_input(OVERVIEW_MOVE_UP),
+            OverviewInputResult::Event(_)
+        ));
+        assert_eq!(s.complete_window_move(model, 7, 1), Some(false));
+        assert!(!s.needs_full_render);
+        assert_eq!(s.accent_render_generation, generation);
     }
 
     #[test]
@@ -4353,7 +4818,7 @@ mod tests {
             }
             assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
             assert!(s.complete_window_move(s.model.clone(), 7, 1).is_some());
-            let mut input = Some(VK_LEFT.0);
+            let mut input = Some(VK_LEFT.0.into());
             let mut replayed = Vec::new();
             while let Some(result) = s.next_input(&mut input) {
                 replayed.push(result);
@@ -4366,7 +4831,8 @@ mod tests {
                         OverviewInputResult::Event(OverviewEvent::MoveWindow {
                             window_id: 8,
                             forward: true,
-                            generation: 1
+                            generation: 1,
+                            binding_generation: None
                         }),
                         OverviewInputResult::Consumed
                     ]
@@ -4426,6 +4892,7 @@ mod tests {
                     window_id: 7,
                     forward: real_move,
                     generation: 1,
+                    binding_generation: None,
                 })
             );
             assert_eq!(s.handle_input(VK_RIGHT.0), OverviewInputResult::Consumed);
@@ -4461,7 +4928,8 @@ mod tests {
             OverviewInputResult::Event(OverviewEvent::MoveWindow {
                 window_id: 7,
                 forward: true,
-                generation
+                generation,
+                binding_generation: None
             })
         );
         assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
@@ -4504,7 +4972,8 @@ mod tests {
             OverviewInputResult::Event(OverviewEvent::MoveWindow {
                 window_id: 8,
                 forward: true,
-                generation: new
+                generation: new,
+                binding_generation: None
             })
         );
         assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
@@ -4553,6 +5022,7 @@ mod tests {
                 window_id: 8,
                 forward: true,
                 generation: 1,
+                binding_generation: None,
             }))
         );
         assert_eq!(s.next_deferred_input(), None);
@@ -4569,6 +5039,182 @@ mod tests {
         );
         assert_eq!(s.next_deferred_input(), Some(OverviewInputResult::Consumed));
         assert_eq!(s.next_deferred_input(), None);
+    }
+
+    /// A keyboard hook with a live binding generation. Hook state is
+    /// process-global, so it holds both hook test locks for the whole test.
+    struct LiveHook {
+        handle: crate::keyboard_hook::KeyboardHookHandle,
+        _events: mpsc::Receiver<crate::keyboard_hook::KeyboardHookEvent>,
+        _press_counts: MutexGuard<'static, ()>,
+        _hook_state: MutexGuard<'static, ()>,
+    }
+
+    impl LiveHook {
+        fn install() -> Self {
+            let hook_state = crate::keyboard_hook::HOOK_STATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(crate::recover_poisoned_mutex);
+            let press_counts = crate::user_press::PRESS_COUNT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(crate::recover_poisoned_mutex);
+            let (handle, events) = crate::keyboard_hook::install_idle_hook(Vec::new()).unwrap();
+            Self {
+                handle,
+                _events: events,
+                _press_counts: press_counts,
+                _hook_state: hook_state,
+            }
+        }
+
+        /// A successful reload: the binds are replaced under a new generation.
+        fn rebind(&self) -> u64 {
+            self.handle
+                .rebind(Vec::new())
+                .expect("the hook still owns the keyboard")
+        }
+    }
+
+    /// An input as the window procedure receives it: posted, decoded, and
+    /// admitted by the session check.
+    fn posted(session: &OverviewInputSession, input: OverviewInput) -> InputKey {
+        let target = session.target().unwrap();
+        let (wparam, lparam) = encode_input(target, input);
+        let (target, key) = decode_input(HWND(target.hwnd as *mut c_void), wparam, lparam);
+        session
+            .posted_key(true, target, key)
+            .expect("the input session is current")
+    }
+
+    #[test]
+    fn mapped_actions_decided_under_replaced_binds_are_dropped_when_posted_input_is_handled() {
+        let hook = LiveHook::install();
+        let session = OverviewInputSession::new();
+        session.acquire(42);
+        let session_generation = session.target().unwrap().generation;
+        // (case, reload replaces the binds before the input is handled, the
+        // press was decided under the replaced binds, the action still runs)
+        for (case, reloads, decided_before_reload, runs) in [
+            ("decided before a successful reload", true, true, false),
+            ("failed reload keeps the binds", false, true, true),
+            ("decided after the reload", true, false, true),
+        ] {
+            for action in [
+                OverviewAction::Navigate(OverviewDirection::Right),
+                OverviewAction::MoveUp,
+                OverviewAction::MoveDown,
+            ] {
+                let mut s = three_card_state();
+                s.input_generation = Some(session_generation);
+                let mut stamp = crate::keyboard_hook::current_binding_generation();
+                if reloads {
+                    let reloaded = hook.rebind();
+                    assert_ne!(reloaded, stamp);
+                    if !decided_before_reload {
+                        stamp = reloaded;
+                    }
+                }
+                let result = s.handle_input(posted(&session, OverviewInput::Action(action, stamp)));
+                if runs {
+                    match action {
+                        OverviewAction::Navigate(_) => {
+                            assert_eq!(result, OverviewInputResult::Repaint, "{case}");
+                            assert_eq!(s.selection_window_id(), Some(8), "{case}");
+                        }
+                        _ => {
+                            assert_eq!(
+                                result,
+                                OverviewInputResult::Event(OverviewEvent::MoveWindow {
+                                    window_id: 7,
+                                    forward: action == OverviewAction::MoveDown,
+                                    generation: session_generation,
+                                    binding_generation: Some(stamp),
+                                }),
+                                "{case}"
+                            );
+                            assert!(s.pending_move, "{case}");
+                        }
+                    }
+                    continue;
+                }
+                assert_eq!(result, OverviewInputResult::Consumed, "{case}: {action:?}");
+                assert!(
+                    !s.pending_move,
+                    "{case}: {action:?} must not wait on a move"
+                );
+                assert_eq!(s.selection_window_id(), Some(7), "{case}: {action:?}");
+                assert_eq!(
+                    s.handle_input(posted(&session, OverviewInput::Key(VK_RETURN.0))),
+                    OverviewInputResult::Event(OverviewEvent::ActivateWindow(7)),
+                    "{case}: a native key is not tied to the binds and still runs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_mapped_actions_are_rechecked_when_replayed_and_do_not_block_later_input() {
+        let hook = LiveHook::install();
+        for reloads in [false, true] {
+            let mut s = three_card_state();
+            assert!(matches!(
+                s.handle_input(OVERVIEW_MOVE_UP),
+                OverviewInputResult::Event(_)
+            ));
+            let stamp = crate::keyboard_hook::current_binding_generation();
+            let deferred = InputKey {
+                key: OVERVIEW_MOVE_DOWN,
+                binding: Some(stamp),
+            };
+            assert_eq!(s.handle_input(deferred), OverviewInputResult::Consumed);
+            assert_eq!(s.handle_input(VK_RIGHT.0), OverviewInputResult::Consumed);
+            assert_eq!(s.handle_input(VK_RETURN.0), OverviewInputResult::Consumed);
+            let current = if reloads { hook.rebind() } else { stamp };
+            assert!(s.complete_window_move(s.model.clone(), 7, 1).is_some());
+
+            if !reloads {
+                assert_eq!(
+                    s.next_deferred_input(),
+                    Some(OverviewInputResult::Event(OverviewEvent::MoveWindow {
+                        window_id: 7,
+                        forward: true,
+                        generation: 1,
+                        binding_generation: Some(stamp),
+                    })),
+                    "a failed reload leaves the queued move alone"
+                );
+                assert!(s.pending_move);
+                assert_eq!(s.next_deferred_input(), None);
+                continue;
+            }
+            assert_eq!(
+                s.next_deferred_input(),
+                Some(OverviewInputResult::Consumed),
+                "the stale move is dropped where it stood in the queue"
+            );
+            assert!(
+                !s.pending_move,
+                "a dropped move must not wait for a completion"
+            );
+            assert_eq!(s.next_deferred_input(), Some(OverviewInputResult::Repaint));
+            assert_eq!(
+                s.next_deferred_input(),
+                Some(OverviewInputResult::Event(OverviewEvent::ActivateWindow(8)))
+            );
+            assert_eq!(s.next_deferred_input(), None);
+            assert_eq!(
+                s.handle_input(InputKey {
+                    key: OVERVIEW_MOVE_DOWN,
+                    binding: Some(current),
+                }),
+                OverviewInputResult::Event(OverviewEvent::MoveWindow {
+                    window_id: 8,
+                    forward: true,
+                    generation: 1,
+                    binding_generation: Some(current),
+                })
+            );
+        }
     }
 
     #[test]
@@ -4623,6 +5269,10 @@ mod tests {
             model,
             visible: true,
             cycle: 0,
+            snapshot_repaint_pending: None,
+            alpha_render_generation: 0,
+            alpha_snapshot_generation: 0,
+            accent_render_generation: 0,
             window_rect: Rect::new(0, 0, 1920, 1080),
             hovered: None,
             selected: None,
@@ -4714,6 +5364,34 @@ mod tests {
             CloseStart::NotAnimatable
         ));
         assert!(s.anim.is_none());
+    }
+
+    #[test]
+    fn reveal_handoff_cannot_start_a_second_close_on_focus_loss() {
+        for (ms, live) in [(0, true), (150, false), (150, true)] {
+            let mut s = overlay_state(glide_model(ms));
+            if live {
+                s.thumbnails.insert(7, ThumbnailHandle::fake());
+            }
+            let shared = Mutex::new(s);
+            let mut transferred = false;
+            let start = begin_daemon_close(&shared, Some(0), |_| {
+                // WM_KILLFOCUS can run synchronously during the handoff.
+                let mut s = shared
+                    .try_lock()
+                    .expect("handoff must not hold the state lock");
+                if s.visible {
+                    assert!(matches!(
+                        start_close(&mut s, None, true),
+                        CloseStart::AlreadyClosing
+                    ));
+                }
+                transferred = true;
+            });
+            assert!(transferred);
+            assert_eq!(matches!(start, CloseStart::Started), ms > 0 && live);
+            begin_daemon_close(&shared, Some(0), |_| panic!("duplicate handoff"));
+        }
     }
 
     #[test]

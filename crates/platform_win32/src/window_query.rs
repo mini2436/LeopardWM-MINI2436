@@ -4,7 +4,7 @@ use leopardwm_core_layout::{Rect, WindowId};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, GWL_STYLE, WS_CAPTION,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
@@ -303,12 +303,11 @@ pub fn is_window_effectively_visible(hwnd: WindowId) -> bool {
     }
 }
 
-/// Check if the Shift key is currently held down.
+/// Check if either Shift key is currently held down.
 ///
-/// Uses `GetKeyState` to poll the keyboard state. Returns `true`
-/// if the high bit is set (key is down).
+/// Polls the asynchronous state because the daemon thread does not pump keyboard messages.
 pub fn is_shift_key_pressed() -> bool {
-    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 }
 }
 
 /// Get the current mouse cursor position in screen coordinates.
@@ -457,42 +456,44 @@ pub fn cursor_is_over_monitor_desktop(monitor_id: crate::MonitorId) -> bool {
     }
 }
 
+fn visible_rect_with_source(
+    dwm: Option<Rect>,
+    fallback: impl FnOnce() -> Option<Rect>,
+) -> Option<(Rect, bool)> {
+    dwm.map(|rect| (rect, true))
+        .or_else(|| fallback().map(|rect| (rect, false)))
+}
+
+pub(crate) fn get_window_visible_rect_with_source(hwnd: WindowId) -> Option<(Rect, bool)> {
+    let hwnd_win = HWND(hwnd as *mut c_void);
+    let mut extended_rect = RECT::default();
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd_win,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut extended_rect as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .ok()
+    .map(|_| {
+        Rect::new(
+            extended_rect.left,
+            extended_rect.top,
+            extended_rect.right - extended_rect.left,
+            extended_rect.bottom - extended_rect.top,
+        )
+    });
+    visible_rect_with_source(dwm, || get_window_chrome_rect(hwnd))
+}
+
 /// Get the visible (DWM extended frame) rect of a window in screen coordinates.
 ///
 /// Returns the rect corresponding to layout coordinates — the visible area
 /// excluding invisible window borders. Falls back to GetWindowRect if DWM
 /// attributes are unavailable.
 pub fn get_window_visible_rect(hwnd: WindowId) -> Option<Rect> {
-    let hwnd_win = HWND(hwnd as *mut c_void);
-    unsafe {
-        let mut extended_rect = RECT::default();
-        if DwmGetWindowAttribute(
-            hwnd_win,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut extended_rect as *mut RECT as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_ok()
-        {
-            return Some(Rect::new(
-                extended_rect.left,
-                extended_rect.top,
-                extended_rect.right - extended_rect.left,
-                extended_rect.bottom - extended_rect.top,
-            ));
-        }
-        let mut win_rect = RECT::default();
-        if GetWindowRect(hwnd_win, &mut win_rect).is_ok() {
-            Some(Rect::new(
-                win_rect.left,
-                win_rect.top,
-                win_rect.right - win_rect.left,
-                win_rect.bottom - win_rect.top,
-            ))
-        } else {
-            None
-        }
-    }
+    get_window_visible_rect_with_source(hwnd).map(|(rect, _)| rect)
 }
 
 /// Get the chrome (GetWindowRect) rect of a window in screen coordinates.
@@ -603,6 +604,21 @@ mod tests {
     use super::*;
     use crate::types::Win32Error;
     use crate::window_id_to_hwnd;
+
+    #[test]
+    fn visible_readback_distinguishes_dwm_from_fallback() {
+        let visible = Rect::new(10, 20, 100, 200);
+        let fallback = Rect::new(5, 15, 110, 210);
+        assert_eq!(
+            visible_rect_with_source(Some(visible), || panic!("fallback must not be read")),
+            Some((visible, true))
+        );
+        assert_eq!(
+            visible_rect_with_source(None, || Some(fallback)),
+            Some((fallback, false))
+        );
+        assert_eq!(visible_rect_with_source(None, || None), None);
+    }
 
     #[test]
     fn test_is_valid_window_zero_returns_false() {
