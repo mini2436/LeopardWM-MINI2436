@@ -1,7 +1,8 @@
 name: Release
 on:
   push:
-    tags: ["v*"]
+    # Fork releases use a suffix so they never collide with upstream tags.
+    tags: ["v*-mini2436.*"]
 permissions:
   contents: read
 
@@ -15,6 +16,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
           targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+      - name: Validate fork release tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^v\d+\.\d+\.\d+-mini2436\.\d+$') {
+            throw "Expected a fork release tag such as v0.4.6-mini2436.1, got '$env:GITHUB_REF_NAME'"
+          }
       - name: Install cargo-wix
         run: cargo install cargo-wix --version ^0.3
       - name: Build release binaries (x86_64)
@@ -74,8 +81,9 @@ jobs:
         shell: bash
         run: |
           VERSION=${GITHUB_REF_NAME#v}
+          CHANGELOG_VERSION=${VERSION%%-mini2436.*}
           # Extract the section for this version from CHANGELOG.md
-          NOTES=$(awk "/^## \\[?${VERSION//./\\.}\\]?/{found=1; next} /^## /{if(found) exit} found{print}" CHANGELOG.md 2>/dev/null || true)
+          NOTES=$(awk "/^## \\[?${CHANGELOG_VERSION//./\\.}\\]?/{found=1; next} /^## /{if(found) exit} found{print}" CHANGELOG.md 2>/dev/null || true)
           if [ -z "$NOTES" ]; then
             echo "body=" >> $GITHUB_OUTPUT
           else

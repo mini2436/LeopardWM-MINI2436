@@ -8066,6 +8066,11 @@ fn detached_workspace_move_rejects_source_gone_after_preflight() {
         for last_window in [false, true] {
             let hwnd = dragged.window_id;
             let mut state = detached_workspace_move_fixture(hwnd, neighbor.window_id, false);
+            state.config.layout.fill_single_window = false;
+            state
+                .focused_workspace_mut()
+                .unwrap()
+                .set_fill_single_window(false);
             if last_window {
                 state
                     .focused_workspace_mut()
