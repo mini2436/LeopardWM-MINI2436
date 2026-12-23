@@ -1,4 +1,5 @@
 name: Release
+# Fork-only release workflow. The tag suffix prevents collisions with upstream releases.
 on:
   push:
     # Fork releases use a suffix so they never collide with upstream tags.
